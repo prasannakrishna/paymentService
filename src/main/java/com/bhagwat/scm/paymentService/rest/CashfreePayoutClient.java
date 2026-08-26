@@ -24,7 +24,7 @@ import org.springframework.web.client.RestClientException;
 public class CashfreePayoutClient {
 
     @Qualifier("cashfreePayoutRestClient")
-    private final RestClient restClient;
+    private final RestClient cashfreePayoutRestClient;
 
     /**
      * Initiates a standard bank transfer via Cashfree Payouts.
@@ -38,7 +38,7 @@ public class CashfreePayoutClient {
                 request.getBeneficiary() != null ? request.getBeneficiary().getBeneficiaryName() : "?");
 
         try {
-            CfPayoutTransferResponse response = restClient.post()
+            CfPayoutTransferResponse response = cashfreePayoutRestClient.post()
                     .uri("/standard-transfer")
                     .body(request)
                     .retrieve()
