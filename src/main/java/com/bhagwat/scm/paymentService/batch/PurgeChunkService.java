@@ -33,6 +33,7 @@ public class PurgeChunkService {
     private final WalletAuditLogRepository   auditLogRepository;
     private final WalletTransactionRepository walletTransactionRepository;
     private final WalletTransferRepository   walletTransferRepository;
+    private final com.bhagwat.scm.paymentService.readmodel.OutboxWriter outboxWriter;
 
     /**
      * Deletes one chunk of expired transfers and all their child records.
@@ -51,6 +52,10 @@ public class PurgeChunkService {
         int auditDeleted   = auditLogRepository.deleteByTransferIdIn(transferIds);
         int txnDeleted     = walletTransactionRepository.deleteByTransferIdIn(transferIds);
         int transferDeleted = walletTransferRepository.deleteByTransferIdIn(transferIds);
+        // bulk deletes bypass the entity listener; tell the read model in the same transaction
+        outboxWriter.write(com.bhagwat.scm.paymentService.readmodel.PaymentOutbox.Aggregate.PURGE,
+                "purge-" + transferIds.size() + "-" + transferIds.get(0),
+                com.bhagwat.scm.paymentService.readmodel.PaymentOutbox.Change.DELETE, transferIds);
 
         log.debug("Purge chunk: transferIds={} auditLogs={} transactions={} transfers={}",
                 transferIds.size(), auditDeleted, txnDeleted, transferDeleted);

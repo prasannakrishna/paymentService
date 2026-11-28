@@ -66,8 +66,8 @@ public class WalletTransferOrchestrator {
     }
 
     // ── Wallet → Account ──────────────────────────────────────────────────────
-
-    @Transactional
+    // Not @Transactional: the debit commits first, then Cashfree is called, then the outcome is recorded
+    // (see WalletToAccountTransferService). Idempotent on the request's idempotencyKey.
     public WalletTransferResponse walletToAccount(WalletToAccountTransferRequest req) {
         WalletTransfer transfer = resolveIdempotency(req.getIdempotencyKey());
         if (transfer != null) return toResponse(transfer);
@@ -89,12 +89,15 @@ public class WalletTransferOrchestrator {
                 .initiatedBy(req.getInitiatedBy())
                 .status(WalletTransferStatus.INITIATED)
                 .build();
-        transfer = transferRepo.save(transfer);
-        auditService.recordTransferEvent(AuditEventType.TRANSFER_INITIATED,
-                transfer.getTransferId(), null, WalletTransferStatus.INITIATED.name(),
-                "W2A: " + req.getAmount() + " from wallet " + req.getSourceWalletId() + " to account " + req.getAccountNumber());
 
-        transfer = w2aService.execute(transfer);
+        try {
+            transfer = w2aService.execute(transfer);
+        } catch (org.springframework.dao.DataIntegrityViolationException dup) {
+            // Concurrent request with the same idempotency key won the insert; nothing was debited by this one.
+            WalletTransfer existing = resolveIdempotency(req.getIdempotencyKey());
+            if (existing != null) return toResponse(existing);
+            throw dup;
+        }
         return toResponse(transfer);
     }
 
@@ -210,6 +213,7 @@ public class WalletTransferOrchestrator {
             case INITIATED        -> "Transfer initiated";
             case PENDING_PAYMENT  -> "Awaiting payment — redirect user to paymentLink";
             case COLLECTING       -> "Payment received, processing payout";
+            case PAYOUT_PENDING   -> "Source debited, payout being dispatched"; 
             case DEBITED          -> "Source wallet debited, payout pending";
             case PAYOUT_INITIATED -> "Payout initiated, awaiting bank settlement";
             case COMPLETED        -> "Transfer completed successfully";

@@ -36,4 +36,21 @@ public class CashfreePayoutProperties {
 
     @Positive
     private int timeoutSeconds = 30;
+
+    /**
+     * Secret used to verify payout webhooks ({@code cashfree.payout.webhook-secret}).
+     * Blank means the PG client secret is used (previous behaviour).
+     */
+    private String webhookSecret;
+
+    /** Payout reconciliation job: {@code cashfree.payout.reconcile.*}. */
+    private Reconcile reconcile = new Reconcile();
+
+    @Data
+    public static class Reconcile {
+        private boolean enabled = true;
+        /** Only transfers stuck in PAYOUT_PENDING for at least this long are reconciled. */
+        private long minAgeSeconds = 120;
+        private int batchSize = 50;
+    }
 }

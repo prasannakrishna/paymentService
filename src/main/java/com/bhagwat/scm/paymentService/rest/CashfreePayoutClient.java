@@ -12,6 +12,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.util.Optional;
+
 /**
  * Low-level HTTP client for the Cashfree Payouts API.
  *
@@ -21,7 +23,7 @@ import org.springframework.web.client.RestClientException;
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class CashfreePayoutClient {
+public class CashfreePayoutClient implements PayoutGateway {
 
     @Qualifier("cashfreePayoutRestClient")
     private final RestClient cashfreePayoutRestClient;
@@ -32,6 +34,7 @@ public class CashfreePayoutClient {
      * @param request payout request with beneficiary and amount
      * @return Cashfree response including {@code cfTransferId} and initial {@code transferStatus}
      */
+    @Override
     public CfPayoutTransferResponse initiateTransfer(CfPayoutTransferRequest request) {
         log.info("Initiating Cashfree payout: transferId={} amount={} beneficiary={}",
                 request.getTransferId(), request.getTransferAmount(),
@@ -69,6 +72,35 @@ public class CashfreePayoutClient {
             log.error("Network error calling Cashfree Payout: transferId={}", request.getTransferId(), e);
             throw new PaymentGatewayException(
                     "Failed to reach Cashfree Payout gateway: " + e.getMessage(),
+                    HttpStatus.SERVICE_UNAVAILABLE, e);
+        }
+    }
+
+    /**
+     * Fetches a transfer by our transfer id: {@code GET /standard-transfer?transfer_id=...}.
+     * NOTE: the exact status endpoint/shape must be confirmed against the Cashfree Payouts account in use.
+     * 404 means Cashfree never received the transfer.
+     */
+    @Override
+    public Optional<CfPayoutTransferResponse> getTransferStatus(String transferId) {
+        try {
+            CfPayoutTransferResponse response = cashfreePayoutRestClient.get()
+                    .uri(uri -> uri.path("/standard-transfer").queryParam("transfer_id", transferId).build())
+                    .retrieve()
+                    .onStatus(status -> status.value() == 404, (req, resp) -> { })
+                    .onStatus(HttpStatusCode::is4xxClientError, (req, resp) -> {
+                        throw new PaymentGatewayException("Cashfree payout status rejected: " + readBodySafely(resp),
+                                HttpStatus.valueOf(resp.getStatusCode().value()));
+                    })
+                    .onStatus(HttpStatusCode::is5xxServerError, (req, resp) -> {
+                        throw new PaymentGatewayException("Cashfree payout status server error", HttpStatus.BAD_GATEWAY);
+                    })
+                    .body(CfPayoutTransferResponse.class);
+            return Optional.ofNullable(response).filter(r -> r.getTransferStatus() != null);
+        } catch (PaymentGatewayException e) {
+            throw e;
+        } catch (RestClientException e) {
+            throw new PaymentGatewayException("Failed to reach Cashfree Payout gateway: " + e.getMessage(),
                     HttpStatus.SERVICE_UNAVAILABLE, e);
         }
     }

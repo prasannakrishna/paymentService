@@ -54,4 +54,14 @@ public class CashfreeProperties {
      */
     @Positive
     private int orderExpiryMinutes = 30;
+
+    /** Webhook acceptance rules: {@code cashfree.webhook.*}. */
+    private Webhook webhook = new Webhook();
+
+    @Data
+    public static class Webhook {
+        /** Webhooks whose timestamp differs from now by more than this are rejected (replay protection). */
+        @Positive
+        private long maxAgeSeconds = 300;
+    }
 }

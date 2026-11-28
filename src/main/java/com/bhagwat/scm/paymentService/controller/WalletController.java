@@ -41,6 +41,7 @@ public class WalletController {
 
     private final WalletService walletService;
     private final WalletTransactionRepository txnRepo;
+    private final com.bhagwat.scm.paymentService.readmodel.WalletReadService readService;
 
     // ── Enterprise wallet ─────────────────────────────────────────────────────
 
@@ -117,24 +118,8 @@ public class WalletController {
             @RequestParam(defaultValue = "0")  int page,
             @RequestParam(defaultValue = "20") int size) {
 
-        PageRequest pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
-        Page<WalletTransaction> txnPage =
-                txnRepo.findByWalletIdAndWalletTypeOrderByCreatedAtDesc(walletId, walletType, pageable);
-
-        List<WalletTransactionDto> dtos = txnPage.getContent().stream()
-                .map(t -> WalletTransactionDto.builder()
-                        .transactionId(t.getTransactionId())
-                        .transferId(t.getTransferId())
-                        .transactionType(t.getTransactionType())
-                        .amount(t.getAmount())
-                        .balanceBefore(t.getBalanceBefore())
-                        .balanceAfter(t.getBalanceAfter())
-                        .currency(t.getCurrency())
-                        .description(t.getDescription())
-                        .createdAt(t.getCreatedAt())
-                        .build())
-                .toList();
-
+        Page<WalletTransactionDto> txnPage = readService.statement(walletId, walletType, page, size);
+        List<WalletTransactionDto> dtos = txnPage.getContent();
         WalletStatementResponse response = WalletStatementResponse.builder()
                 .walletId(walletId)
                 .currency("INR")

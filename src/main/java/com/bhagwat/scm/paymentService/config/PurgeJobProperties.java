@@ -15,7 +15,10 @@ import org.springframework.stereotype.Component;
  *   purge.batch.thread-pool-size   = parallel worker threads (default: 4)
  *   purge.batch.max-parallel-chunks= max concurrent chunks in-flight (default: 8)
  *   purge.batch.retention-years    = data older than this is purged (default: 7)
- *   purge.batch.dry-run            = log counts only, do NOT delete (default: false)
+ *   purge.batch.dry-run            = log counts only, do NOT delete (default: TRUE)
+ *
+ * Finance data (transfers, ledger entries, payments) must be archived, not deleted. Deletion only happens when
+ * an operator explicitly sets purge.batch.dry-run=false after the data has been archived elsewhere.
  */
 @Data
 @Component
@@ -47,6 +50,7 @@ public class PurgeJobProperties {
     /**
      * When true, the job scans and logs what would be deleted but performs no deletions.
      * Safe to run in production to preview the expected purge volume.
+     * DEFAULT IS TRUE: nothing is deleted unless an operator turns this off deliberately.
      */
-    private boolean dryRun = false;
+    private boolean dryRun = true;
 }

@@ -15,6 +15,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.math.BigDecimal;
 
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
@@ -44,6 +46,7 @@ public class PaymentGatewayService {
     private final CashfreeProperties cashfreeProps;
     private final WebhookSignatureVerifier signatureVerifier;
     private final PaymentEventPublisher paymentEventPublisher;
+    private final TransactionTemplate tx;
 
     // ── Initiate Payment ──────────────────────────────────────────────────────
 
@@ -86,14 +89,14 @@ public class PaymentGatewayService {
             cfResponse = cashfreeClient.createOrder(cfRequest);
         } catch (PaymentGatewayException e) {
             // Mark as FAILED and re-throw so the client gets an error
-            txn.setStatus(TransactionStatus.FAILED);
+            txn.transitionTo(TransactionStatus.FAILED);
             txn.setFailureReason("Gateway error during order creation: " + e.getMessage());
             transactionRepo.save(txn);
             throw e;
         }
 
         // ── Update transaction with Cashfree details ───────────────────────────
-        txn.setStatus(TransactionStatus.PENDING_PAYMENT);
+        txn.transitionTo(TransactionStatus.PENDING_PAYMENT);
         txn.setCfOrderId(cfResponse.getCfOrderId());
         txn.setPaymentSessionId(cfResponse.getPaymentSessionId());
         txn.setPaymentLink(cfResponse.getHostedCheckoutUrl());
@@ -113,17 +116,16 @@ public class PaymentGatewayService {
      * Returns the current status of a payment transaction.
      * Merges locally stored data with a live Cashfree order status poll.
      */
-    @Transactional(readOnly = true)
     public PaymentStatusResponse getStatus(String transactionId) {
         PaymentTransaction txn = transactionRepo.findById(transactionId)
                 .orElseThrow(() -> new IllegalArgumentException("Transaction not found: " + transactionId));
 
         // For terminal states, return stored data without hitting Cashfree
-        if (isTerminalState(txn.getStatus())) {
+        if (PaymentTransaction.isTerminal(txn.getStatus())) {
             return buildStatusResponse(txn, null);
         }
 
-        // For active states, check Cashfree for live status
+        // Active state: poll Cashfree (outside any DB transaction)
         CfOrderStatusResponse liveStatus = null;
         try {
             if (txn.getCfOrderId() != null) {
@@ -134,7 +136,29 @@ public class PaymentGatewayService {
                     transactionId, e.getMessage());
         }
 
+        // A status check that finds the order PAID settles the transaction (and emits payment.collected once).
+        if (liveStatus != null && "PAID".equalsIgnoreCase(liveStatus.getOrderStatus())) {
+            final CfOrderStatusResponse live = liveStatus;
+            PaymentTransaction updated = tx.execute(st -> applyLiveSuccess(transactionId, live));
+            if (updated != null) {
+                return buildStatusResponse(updated, liveStatus);
+            }
+        }
         return buildStatusResponse(txn, liveStatus);
+    }
+
+    /** Runs inside a transaction. Re-loads the row so the decision uses current state. */
+    private PaymentTransaction applyLiveSuccess(String transactionId, CfOrderStatusResponse live) {
+        PaymentTransaction txn = transactionRepo.findById(transactionId).orElse(null);
+        if (txn == null) return null;
+        CfPaymentDetail ok = live.getPayments() == null ? null : live.getPayments().stream()
+                .filter(p -> "SUCCESS".equalsIgnoreCase(p.getPaymentStatus()))
+                .findFirst().orElse(null);
+        if (ok == null) return txn;
+        settleSuccess(txn, ok.getCfPaymentId(), ok.getBankReference(), ok.getPaymentAmount(),
+                ok.getPaymentCurrency() != null ? ok.getPaymentCurrency() : live.getOrderCurrency(),
+                null, "status-check");
+        return transactionRepo.save(txn);
     }
 
     // ── Process Webhook ───────────────────────────────────────────────────────
@@ -183,17 +207,23 @@ public class PaymentGatewayService {
             return;
         }
 
-        // Idempotency: don't overwrite a terminal state with a duplicate webhook
-        if (isTerminalState(txn.getStatus())) {
-            log.info("Ignoring duplicate webhook for terminal transaction: transactionId={} status={}",
-                    txn.getTransactionId(), txn.getStatus());
+        // Idempotency / state guard: a terminal state never changes. A late SUCCESS after a failed or
+        // cancelled attempt means money may have been taken for a transaction we closed: flag it for review.
+        if (PaymentTransaction.isTerminal(txn.getStatus())) {
+            if ("PAYMENT_SUCCESS_WEBHOOK".equals(eventType) && txn.getStatus() != TransactionStatus.SUCCESS
+                    && !txn.isReviewFlagged()) {
+                flagForReview(txn, "SUCCESS webhook received after transaction was " + txn.getStatus());
+                transactionRepo.save(txn);
+            } else {
+                log.info("Ignoring duplicate webhook for terminal transaction: transactionId={} status={}",
+                        txn.getTransactionId(), txn.getStatus());
+            }
             return;
         }
 
         // ── Apply status transition ────────────────────────────────────────────
         applyWebhookStatus(txn, payload);
         transactionRepo.save(txn);
-
         log.info("Transaction updated from webhook: transactionId={} newStatus={} paymentStatus={}",
                 txn.getTransactionId(), txn.getStatus(), paymentStatus);
     }
@@ -219,6 +249,11 @@ public class PaymentGatewayService {
                 .creditorName(req.getCreditor().getName())
                 .creditorAccount(req.getCreditor().getAccountNumber())
                 .creditorIfsc(req.getCreditor().getIfscCode())
+                // Finance linkage
+                .invoiceIds(req.getInvoiceIds() == null ? new java.util.ArrayList<>() : new java.util.ArrayList<>(req.getInvoiceIds()))
+                .payerPartyId(req.getPayerPartyId() != null ? req.getPayerPartyId() : req.getDebitor().getDebitorId())
+                .payerType(req.getPayerType() != null ? req.getPayerType() : "CUSTOMER")
+                .collectionAccount(req.getCollectionAccount() != null ? req.getCollectionAccount() : "ESCROW")
                 .build();
     }
 
@@ -292,6 +327,7 @@ public class PaymentGatewayService {
     private void applyWebhookStatus(PaymentTransaction txn, CfWebhookPayload payload) {
         String eventType     = payload.getType();
         CfWebhookPayload.CfWebhookPayment payment = payload.getData().getPayment();
+        CfWebhookPayload.CfWebhookOrder order = payload.getData().getOrder();
 
         txn.setWebhookReceived(true);
         txn.setWebhookEventType(eventType);
@@ -300,28 +336,82 @@ public class PaymentGatewayService {
 
         switch (eventType) {
             case "PAYMENT_SUCCESS_WEBHOOK" -> {
-                txn.setStatus(TransactionStatus.SUCCESS);
-                txn.setBankReference(payment.getBankReference());
-                // Publish asynchronously after transaction commits
-                paymentEventPublisher.publishStandalonePaymentSuccess(txn);
+                String currency = payment.getPaymentCurrency() != null
+                        ? payment.getPaymentCurrency()
+                        : (order != null ? order.getOrderCurrency() : null);
+                settleSuccess(txn, payment.getCfPaymentId(), payment.getBankReference(),
+                        payment.getPaymentAmount(), currency, payment.getPaymentGroup(), "webhook");
             }
             case "PAYMENT_FAILED_WEBHOOK" -> {
-                txn.setStatus(TransactionStatus.FAILED);
+                txn.transitionTo(TransactionStatus.FAILED);
                 CfPaymentDetail.CfErrorDetails err = payload.getData().getErrorDetails();
                 txn.setFailureReason(err != null
                         ? err.getErrorDescription() + " [" + err.getErrorCode() + "]"
                         : payment.getPaymentMessage());
             }
             case "PAYMENT_USER_DROPPED_WEBHOOK" -> {
-                txn.setStatus(TransactionStatus.CANCELLED);
+                txn.transitionTo(TransactionStatus.CANCELLED);
                 txn.setFailureReason("User dropped payment on checkout page");
             }
             default -> {
                 log.warn("Unhandled Cashfree webhook event type: {} for transactionId={}",
                         eventType, txn.getTransactionId());
-                txn.setStatus(TransactionStatus.PROCESSING);
+                txn.transitionTo(TransactionStatus.PROCESSING);
             }
         }
+    }
+
+    /**
+     * Single place where a gateway payment becomes SUCCESS. Must run inside a transaction.
+     *
+     * The paid amount and currency must equal the transaction's. On a mismatch the transaction is flagged for
+     * manual review, stays non-terminal and nothing is emitted. On a match the status moves to SUCCESS and, in
+     * the same transaction, payment.success.events and payment.collected are queued in the event outbox
+     * (once: a terminal transaction never re-enters this path, and the outbox ignores a repeated eventId).
+     */
+    private void settleSuccess(PaymentTransaction txn, String cfPaymentId, String bankReference,
+                               BigDecimal paidAmount, String paidCurrency, String paymentGroup, String source) {
+        if (txn.getStatus() == TransactionStatus.SUCCESS) {
+            return;
+        }
+        if (PaymentTransaction.isTerminal(txn.getStatus())) {
+            if (!txn.isReviewFlagged()) {
+                flagForReview(txn, "Success reported by " + source + " after transaction was " + txn.getStatus());
+            }
+            return;
+        }
+        if (txn.isReviewFlagged()) {
+            log.error("Transaction {} is flagged for review ({}); success from {} not applied",
+                    txn.getTransactionId(), txn.getReviewReason(), source);
+            return;
+        }
+        boolean amountOk = paidAmount != null && txn.getAmount() != null
+                && paidAmount.compareTo(txn.getAmount()) == 0;
+        boolean currencyOk = paidCurrency != null && paidCurrency.equalsIgnoreCase(txn.getCurrency());
+        if (!amountOk || !currencyOk) {
+            flagForReview(txn, "Paid " + paidAmount + " " + paidCurrency + " but transaction expects "
+                    + txn.getAmount() + " " + txn.getCurrency() + " (" + source + ")");
+            txn.setCfPaymentId(cfPaymentId);
+            txn.setGatewayPaymentStatus("SUCCESS");
+            if (txn.getStatus() != TransactionStatus.PROCESSING) {
+                txn.transitionTo(TransactionStatus.PROCESSING);
+            }
+            return;
+        }
+        txn.transitionTo(TransactionStatus.SUCCESS);
+        txn.setCfPaymentId(cfPaymentId);
+        txn.setGatewayPaymentStatus("SUCCESS");
+        txn.setBankReference(bankReference);
+        if (paymentGroup != null) txn.setPaymentGroup(paymentGroup);
+        paymentEventPublisher.publishStandalonePaymentSuccess(txn);
+        paymentEventPublisher.publishPaymentCollected(txn);
+    }
+
+    private void flagForReview(PaymentTransaction txn, String reason) {
+        txn.setReviewRequired(Boolean.TRUE);
+        txn.setReviewReason(reason.length() > 490 ? reason.substring(0, 490) : reason);
+        log.error("PAYMENT NEEDS REVIEW: transactionId={} orderId={} reason={}",
+                txn.getTransactionId(), txn.getOrderId(), reason);
     }
 
     private CfWebhookPayload parseWebhookPayload(String rawBody) {
@@ -348,11 +438,7 @@ public class PaymentGatewayService {
     }
 
     private boolean isTerminalState(TransactionStatus status) {
-        return status == TransactionStatus.SUCCESS
-                || status == TransactionStatus.FAILED
-                || status == TransactionStatus.EXPIRED
-                || status == TransactionStatus.CANCELLED
-                || status == TransactionStatus.REFUNDED;
+        return PaymentTransaction.isTerminal(status);
     }
 
     private String describeStatus(TransactionStatus status) {

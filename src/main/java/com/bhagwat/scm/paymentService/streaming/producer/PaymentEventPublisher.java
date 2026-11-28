@@ -8,19 +8,22 @@ import com.bhagwat.scm.paymentService.entity.wallet.IndividualWallet;
 import com.bhagwat.scm.paymentService.entity.wallet.WalletTransfer;
 import com.bhagwat.scm.paymentService.repository.EnterpriseWalletRepository;
 import com.bhagwat.scm.paymentService.repository.IndividualWalletRepository;
-import com.bhagwat.scm.kafka.producer.KafkaMessageProducer;
+import com.bhagwat.scm.paymentService.outbox.EventOutbox;
+import com.bhagwat.scm.paymentService.streaming.event.PaymentCollectedEvent;
 import com.bhagwat.scm.paymentService.streaming.event.PaymentSuccessEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
+import java.time.Instant;
+import java.util.ArrayList;
 
 /**
+ * Queues Kafka events in the transactional outbox (event_outbox); EventOutboxRelay sends them after commit.
+ * Must be called inside the transaction that changes the payment state.
+ *
  * Publishes {@link PaymentSuccessEvent} to the Kafka source topic.
  *
  * The Kafka Streams topology then routes each event to either:
@@ -39,12 +42,14 @@ import java.util.concurrent.CompletableFuture;
 @RequiredArgsConstructor
 public class PaymentEventPublisher {
 
-    private final KafkaMessageProducer kafkaProducer;
+    private final EventOutbox eventOutbox;
     private final IndividualWalletRepository individualWalletRepository;
     private final EnterpriseWalletRepository enterpriseWalletRepository;
 
     @Value("${payment.topics.success:payment.success.events}")
     private String successTopic;
+    @Value("${payment.topics.collected:payment.collected}")
+    private String collectedTopic;
 
     // =========================================================================
     // Wallet-based payments
@@ -57,18 +62,11 @@ public class PaymentEventPublisher {
      * @param transfer the completed WalletTransfer
      */
     public void publishWalletPaymentSuccess(WalletTransfer transfer) {
-        try {
-            PaymentSuccessEvent event = buildWalletEvent(transfer);
-            String routingKey = resolveRoutingKey(event);
-            sendAsync(routingKey, event);
-            log.info("PaymentSuccessEvent published: transferId={} sourceType={} key={}",
-                    transfer.getTransferId(), event.getSourceType(), routingKey);
-        } catch (Exception e) {
-            // Non-critical: the primary transaction already committed.
-            // The purge job or reconciliation process can replay missed events.
-            log.error("Failed to publish PaymentSuccessEvent for transferId={}: {}",
-                    transfer.getTransferId(), e.getMessage(), e);
-        }
+        PaymentSuccessEvent event = buildWalletEvent(transfer);
+        String routingKey = resolveRoutingKey(event);
+        queue(routingKey, event);
+        log.info("PaymentSuccessEvent queued: transferId={} sourceType={} key={}",
+                transfer.getTransferId(), event.getSourceType(), routingKey);
     }
 
     // =========================================================================
@@ -82,16 +80,50 @@ public class PaymentEventPublisher {
      * @param txn the succeeded PaymentTransaction
      */
     public void publishStandalonePaymentSuccess(PaymentTransaction txn) {
-        try {
-            PaymentSuccessEvent event = buildStandaloneEvent(txn);
-            String routingKey = txn.getDebitorId() != null ? txn.getDebitorId() : txn.getTransactionId();
-            sendAsync(routingKey, event);
-            log.info("Standalone PaymentSuccessEvent published: transactionId={} debitorId={}",
-                    txn.getTransactionId(), txn.getDebitorId());
-        } catch (Exception e) {
-            log.error("Failed to publish standalone PaymentSuccessEvent for transactionId={}: {}",
-                    txn.getTransactionId(), e.getMessage(), e);
-        }
+        PaymentSuccessEvent event = buildStandaloneEvent(txn);
+        String routingKey = txn.getDebitorId() != null ? txn.getDebitorId() : txn.getTransactionId();
+        queue(routingKey, event);
+        log.info("Standalone PaymentSuccessEvent queued: transactionId={} debitorId={}",
+                txn.getTransactionId(), txn.getDebitorId());
+    }
+
+    // =========================================================================
+    // payment.collected (finance contract)
+    // =========================================================================
+
+    /**
+     * Queues {@code payment.collected} for a gateway payment that just reached SUCCESS.
+     * The eventId is derived from the transaction id, so queueing twice yields one row.
+     *
+     * @return true if newly queued
+     */
+    public boolean publishPaymentCollected(PaymentTransaction txn) {
+        PaymentCollectedEvent event = PaymentCollectedEvent.builder()
+                .eventId("pay-" + txn.getTransactionId())
+                .occurredAt(Instant.now().toString())
+                .paymentId(txn.getTransactionId())
+                .pgOrderId(txn.getCfOrderId() != null ? txn.getCfOrderId() : txn.getOrderId())
+                .cfPaymentId(txn.getCfPaymentId())
+                .amount(txn.getAmount().setScale(2, java.math.RoundingMode.UNNECESSARY).toPlainString())
+                .currency(txn.getCurrency())
+                .method(resolveMethod(txn))
+                .payerPartyId(txn.getPayerPartyId() != null ? txn.getPayerPartyId() : txn.getDebitorId())
+                .payerType(txn.getPayerType() != null ? txn.getPayerType() : "CUSTOMER")
+                .collectionAccount(txn.getCollectionAccount() != null ? txn.getCollectionAccount() : "ESCROW")
+                .invoiceIds(txn.getInvoiceIds() == null ? new ArrayList<>() : new ArrayList<>(txn.getInvoiceIds()))
+                .orderId(txn.getOrderId())
+                .bankReference(txn.getBankReference())
+                .build();
+        boolean queued = eventOutbox.enqueue(collectedTopic, txn.getTransactionId(), event.getEventId(),
+                event.getEventType(), event);
+        log.info("payment.collected {}: transactionId={} amount={} account={}",
+                queued ? "queued" : "already queued", txn.getTransactionId(), event.getAmount(), event.getCollectionAccount());
+        return queued;
+    }
+
+    private String resolveMethod(PaymentTransaction txn) {
+        if (txn.getPaymentGroup() != null) return txn.getPaymentGroup().toUpperCase();
+        return txn.getPaymentMethod() != null ? txn.getPaymentMethod().name() : null;
     }
 
     // =========================================================================
@@ -100,7 +132,7 @@ public class PaymentEventPublisher {
 
     private PaymentSuccessEvent buildWalletEvent(WalletTransfer transfer) {
         PaymentSuccessEvent.PaymentSuccessEventBuilder b = PaymentSuccessEvent.builder()
-                .eventId(UUID.randomUUID().toString())
+                .eventId("pay-success-" + transfer.getTransferId())
                 .transferId(transfer.getTransferId())
                 .transferType(transfer.getTransferType())
                 .pgOrderId(transfer.getPgOrderId())
@@ -143,7 +175,7 @@ public class PaymentEventPublisher {
 
     private PaymentSuccessEvent buildStandaloneEvent(PaymentTransaction txn) {
         return PaymentSuccessEvent.builder()
-                .eventId(UUID.randomUUID().toString())
+                .eventId("pay-success-" + txn.getTransactionId())
                 .sourceType("STANDALONE_PG")
                 .customerId(txn.getDebitorId())
                 .transferId(txn.getTransactionId())
@@ -192,20 +224,8 @@ public class PaymentEventPublisher {
         return event.getTransferId();
     }
 
-    private void sendAsync(String key, PaymentSuccessEvent event) {
-        CompletableFuture<SendResult<String, String>> future =
-                kafkaProducer.sendAsync(successTopic, key, event);
-
-        future.whenComplete((result, ex) -> {
-            if (ex != null) {
-                log.error("Kafka send failed for eventId={} key={}: {}",
-                        event.getEventId(), key, ex.getMessage());
-            } else {
-                log.debug("Kafka send success: eventId={} partition={} offset={}",
-                        event.getEventId(),
-                        result.getRecordMetadata().partition(),
-                        result.getRecordMetadata().offset());
-            }
-        });
+    /** Same JSON object the JsonSerializer used to produce: consumers (Kafka Streams JsonSerde) are unchanged. */
+    private void queue(String key, PaymentSuccessEvent event) {
+        eventOutbox.enqueue(successTopic, key, event.getEventId(), "PAYMENT_SUCCESS", event);
     }
 }

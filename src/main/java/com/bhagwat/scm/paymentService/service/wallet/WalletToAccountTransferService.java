@@ -1,31 +1,31 @@
 package com.bhagwat.scm.paymentService.service.wallet;
 
 import com.bhagwat.scm.paymentService.common.*;
-import com.bhagwat.scm.paymentService.dto.cashfree.payout.CfPayoutTransferRequest;
-import com.bhagwat.scm.paymentService.dto.cashfree.payout.CfPayoutTransferResponse;
 import com.bhagwat.scm.paymentService.entity.wallet.WalletTransaction;
 import com.bhagwat.scm.paymentService.entity.wallet.WalletTransfer;
 import com.bhagwat.scm.paymentService.repository.WalletTransactionRepository;
 import com.bhagwat.scm.paymentService.repository.WalletTransferRepository;
-import com.bhagwat.scm.paymentService.rest.CashfreePayoutClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.util.UUID;
 
 /**
- * Debit a wallet and initiate a Cashfree Payout to a bank account.
+ * Debit a wallet and pay out to a bank account through Cashfree Payouts.
  *
- * Flow:
- *   1. Debit wallet (optimistic locking, synchronous)
- *   2. Record DEBIT ledger entry
- *   3. Call Cashfree Payout API
- *   4. On payout accepted → status = PAYOUT_INITIATED (returns to client)
- *   5. On payout webhook SUCCESS → status = COMPLETED (via WalletWebhookHandler)
- *   6. On payout webhook FAILED → reverse debit → status = REVERSED
+ * Flow (no remote call inside a database transaction):
+ *   1. Transaction 1: lock + debit the wallet, write the DEBIT ledger entry, save the transfer as
+ *      PAYOUT_PENDING. Commit.
+ *   2. PayoutExecutor calls Cashfree (no transaction).
+ *   3. Transaction 2 (inside the executor): PAYOUT_INITIATED, or on a definite rejection the wallet is
+ *      re-credited and the transfer is REVERSED. A timeout leaves PAYOUT_PENDING for PayoutReconciliationJob.
+ *   4. Payout webhook SUCCESS -> COMPLETED; FAILED -> debit reversed (WalletWebhookHandler).
+ *
+ * This method is intentionally not @Transactional. Idempotency on the transfer is the caller's job (the
+ * idempotency key is unique on wallet_transfers; a duplicate insert fails before any money moves).
  */
 @Slf4j
 @Service
@@ -36,102 +36,54 @@ public class WalletToAccountTransferService {
     private final WalletTransferRepository    transferRepo;
     private final WalletTransactionRepository txnRepo;
     private final WalletAuditService          auditService;
-    private final CashfreePayoutClient        payoutClient;
+    private final PayoutExecutor              payoutExecutor;
+    private final TransactionTemplate         tx;
 
-    @Transactional
     public WalletTransfer execute(WalletTransfer transfer) {
         log.info("W2A transfer: transferId={} srcWallet={} dstAccount={} amount={}",
                 transfer.getTransferId(), transfer.getSourceWalletId(),
                 transfer.getDestinationAccountNumber(), transfer.getAmount());
 
-        // ── Step 1: Debit wallet ───────────────────────────────────────────────
+        // ── Transaction 1: debit + record intent ───────────────────────────────
+        WalletTransfer pending = tx.execute(st -> debitAndRecordIntent(transfer));
+
+        auditService.recordTransferEvent(AuditEventType.TRANSFER_INITIATED,
+                pending.getTransferId(), null, WalletTransferStatus.PAYOUT_PENDING.name(),
+                "W2A: " + pending.getAmount() + " from wallet " + pending.getSourceWalletId()
+                        + " to account " + pending.getDestinationAccountNumber());
+
+        // ── Cashfree call + transaction 2 ──────────────────────────────────────
+        return payoutExecutor.dispatch(pending.getTransferId());
+    }
+
+    private WalletTransfer debitAndRecordIntent(WalletTransfer transfer) {
         BigDecimal balanceBefore = balanceService.debit(
                 transfer.getSourceWalletId(),
                 transfer.getSourceWalletType(),
                 transfer.getAmount());
 
-        transfer.setStatus(WalletTransferStatus.DEBITED);
-        transferRepo.save(transfer);
+        transfer.setStatus(WalletTransferStatus.PAYOUT_PENDING);
+        WalletTransfer saved = transferRepo.save(transfer);
 
-        WalletTransaction debitTxn = WalletTransaction.builder()
+        txnRepo.save(WalletTransaction.builder()
                 .transactionId(UUID.randomUUID().toString())
-                .transferId(transfer.getTransferId())
-                .walletId(transfer.getSourceWalletId())
-                .walletType(transfer.getSourceWalletType())
+                .transferId(saved.getTransferId())
+                .walletId(saved.getSourceWalletId())
+                .walletType(saved.getSourceWalletType())
                 .transactionType(WalletTransactionType.DEBIT)
-                .amount(transfer.getAmount())
+                .amount(saved.getAmount())
                 .balanceBefore(balanceBefore)
-                .balanceAfter(balanceBefore.subtract(transfer.getAmount()))
-                .currency(transfer.getCurrency())
-                .description("W2A debit → " + transfer.getDestinationAccountNumber())
-                .build();
-        txnRepo.save(debitTxn);
+                .balanceAfter(balanceBefore.subtract(saved.getAmount()))
+                .currency(saved.getCurrency())
+                .description("W2A debit → " + saved.getDestinationAccountNumber())
+                .build());
 
         auditService.record(AuditEventType.BALANCE_DEBITED,
-                transfer.getSourceWalletId(), transfer.getSourceWalletType(),
-                transfer.getTransferId(),
-                balanceBefore.toString(), balanceBefore.subtract(transfer.getAmount()).toString(),
-                transfer.getInitiatedBy(),
-                "W2A debit: " + transfer.getAmount());
-
-        // ── Step 2: Initiate Cashfree Payout ──────────────────────────────────
-        CfPayoutTransferRequest cfRequest = buildPayoutRequest(transfer);
-        try {
-            CfPayoutTransferResponse cfResponse = payoutClient.initiateTransfer(cfRequest);
-            transfer.setCfPayoutId(cfResponse.getCfTransferId());
-            transfer.setStatus(WalletTransferStatus.PAYOUT_INITIATED);
-            transfer = transferRepo.save(transfer);
-            auditService.recordTransferEvent(AuditEventType.TRANSFER_PAYOUT_INITIATED,
-                    transfer.getTransferId(), WalletTransferStatus.DEBITED.name(),
-                    WalletTransferStatus.PAYOUT_INITIATED.name(),
-                    "Payout initiated: cfTransferId=" + cfResponse.getCfTransferId());
-            log.info("W2A payout initiated: transferId={} cfTransferId={}",
-                    transfer.getTransferId(), cfResponse.getCfTransferId());
-        } catch (Exception e) {
-            // Payout failed — reverse the debit
-            log.error("W2A payout API call failed, reversing debit: transferId={}", transfer.getTransferId(), e);
-            reverseDebit(transfer, balanceBefore.subtract(transfer.getAmount()));
-            transfer.setStatus(WalletTransferStatus.REVERSED);
-            transfer.setFailureReason("Payout initiation failed: " + e.getMessage());
-            transferRepo.save(transfer);
-            auditService.recordTransferEvent(AuditEventType.TRANSFER_REVERSED,
-                    transfer.getTransferId(), WalletTransferStatus.DEBITED.name(),
-                    WalletTransferStatus.REVERSED.name(), "Payout failed, debit reversed: " + e.getMessage());
-            throw e;
-        }
-        return transfer;
-    }
-
-    private void reverseDebit(WalletTransfer transfer, BigDecimal currentBalance) {
-        BigDecimal before = balanceService.credit(
-                transfer.getSourceWalletId(), transfer.getSourceWalletType(), transfer.getAmount());
-        WalletTransaction reversalTxn = WalletTransaction.builder()
-                .transactionId(UUID.randomUUID().toString())
-                .transferId(transfer.getTransferId())
-                .walletId(transfer.getSourceWalletId())
-                .walletType(transfer.getSourceWalletType())
-                .transactionType(WalletTransactionType.CREDIT)
-                .amount(transfer.getAmount())
-                .balanceBefore(before)
-                .balanceAfter(before.add(transfer.getAmount()))
-                .currency(transfer.getCurrency())
-                .description("W2A reversal — payout failed")
-                .build();
-        txnRepo.save(reversalTxn);
-    }
-
-    private CfPayoutTransferRequest buildPayoutRequest(WalletTransfer transfer) {
-        return CfPayoutTransferRequest.builder()
-                .transferId(transfer.getTransferId())
-                .transferAmount(transfer.getNetAmount())
-                .transferRemarks(transfer.getDescription())
-                .beneficiary(CfPayoutTransferRequest.CfPayoutBeneficiary.builder()
-                        .beneficiaryName(transfer.getDestinationAccountName())
-                        .bankAccount(CfPayoutTransferRequest.CfPayoutBeneficiary.BankAccount.builder()
-                                .accountNumber(transfer.getDestinationAccountNumber())
-                                .accountIfsc(transfer.getDestinationIfsc())
-                                .build())
-                        .build())
-                .build();
+                saved.getSourceWalletId(), saved.getSourceWalletType(),
+                saved.getTransferId(),
+                balanceBefore.toString(), balanceBefore.subtract(saved.getAmount()).toString(),
+                saved.getInitiatedBy(),
+                "W2A debit: " + saved.getAmount());
+        return saved;
     }
 }

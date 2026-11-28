@@ -7,7 +7,9 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
+import jakarta.validation.constraints.Pattern;
 import java.math.BigDecimal;
+import java.util.List;
 
 /**
  * Request to initiate a payment through the Cashfree Payment Gateway.
@@ -39,6 +41,7 @@ public class InitiatePaymentRequest {
     private String orderId;
 
     @NotNull(message = "Amount is required")
+    @jakarta.validation.constraints.Digits(integer = 13, fraction = 2, message = "Amount supports at most 2 decimal places")
     @DecimalMin(value = "1.00", message = "Amount must be at least 1.00")
     private BigDecimal amount;
 
@@ -66,4 +69,15 @@ public class InitiatePaymentRequest {
      * Use the orderId if you don't have a separate idempotency key.
      */
     private String idempotencyKey;
+
+    // ── Finance linkage (all optional) ────────────────────────────────────────
+    /** Invoices this payment pays; carried into the payment.collected event. */
+    private List<String> invoiceIds;
+    /** Party that is paying. Defaults to debitor.debitorId. */
+    private String payerPartyId;
+    /** CUSTOMER, SELLER, ... Defaults to CUSTOMER. */
+    private String payerType;
+    /** ESCROW (default) or OPERATING (Commart's own subscription invoices only). */
+    @Pattern(regexp = "ESCROW|OPERATING", message = "collectionAccount must be ESCROW or OPERATING")
+    private String collectionAccount;
 }

@@ -30,6 +30,9 @@ public interface WalletTransferRepository
 
     List<WalletTransfer> findByDestinationWalletIdOrderByInitiatedAtDesc(String walletId);
 
+    List<WalletTransfer> findByStatusAndUpdatedAtBeforeOrderByUpdatedAtAsc(
+            WalletTransferStatus status, LocalDateTime before, Pageable pageable);
+
     Page<WalletTransfer> findByStatusOrderByInitiatedAtDesc(WalletTransferStatus status, Pageable pageable);
 
     // ── Purge support ─────────────────────────────────────────────────────────

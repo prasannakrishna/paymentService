@@ -11,6 +11,10 @@ import org.hibernate.annotations.UpdateTimestamp;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Persistent record for every payment initiated through the Cashfree gateway.
@@ -141,6 +145,33 @@ public class PaymentTransaction {
     @Column(length = 50)
     private String webhookEventType;
 
+    // ── Finance linkage (FINANCE-CONTRACTS v1, payment.collected) ──────────────
+    /** Invoices this payment settles. Carried unchanged into payment.collected. */
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "payment_transaction_invoice_ids",
+            joinColumns = @JoinColumn(name = "transaction_id"))
+    @Column(name = "invoice_id", length = 100)
+    @Builder.Default
+    private List<String> invoiceIds = new ArrayList<>();
+    /** Party that paid (defaults to debitorId when not supplied). */
+    @Column(length = 100)
+    private String payerPartyId;
+    /** CUSTOMER, SELLER, ... (defaults to CUSTOMER when not supplied). */
+    @Column(length = 30)
+    private String payerType;
+    /** ESCROW (default when null) or OPERATING (Commart's own subscription invoices). */
+    @Column(length = 12)
+    private String collectionAccount;
+    /** Cashfree payment_group of the successful attempt (upi, credit_card, ...). */
+    @Column(length = 30)
+    private String paymentGroup;
+    // ── Manual review ──────────────────────────────────────────────────────────
+    /** True when the gateway result disagreed with this record (amount/currency, late success). No event is emitted. */
+    @Column(columnDefinition = "boolean default false")
+    private Boolean reviewRequired;
+    @Column(length = 500)
+    private String reviewReason;
+
     // ── Timestamps ─────────────────────────────────────────────────────────────
 
     @Column(nullable = false, updatable = false)
@@ -157,5 +188,35 @@ public class PaymentTransaction {
     private void onPersist() {
         if (initiatedAt == null) initiatedAt = LocalDateTime.now();
         if (status == null) status = TransactionStatus.INITIATED;
+    }
+
+    // ── State machine ──────────────────────────────────────────────────────────
+
+    private static final Set<TransactionStatus> TERMINAL = EnumSet.of(
+            TransactionStatus.SUCCESS, TransactionStatus.FAILED, TransactionStatus.EXPIRED,
+            TransactionStatus.CANCELLED, TransactionStatus.REFUNDED);
+
+    public static boolean isTerminal(TransactionStatus status) {
+        return TERMINAL.contains(status);
+    }
+
+    /** The only place gateway status changes are validated. Terminal states never move, except SUCCESS to REFUNDED. */
+    public static boolean canTransition(TransactionStatus from, TransactionStatus to) {
+        if (from == to) return true;
+        if (from == null) return true;
+        if (from == TransactionStatus.SUCCESS) return to == TransactionStatus.REFUNDED;
+        return !isTerminal(from);
+    }
+
+    public void transitionTo(TransactionStatus next) {
+        if (!canTransition(status, next)) {
+            throw new IllegalStateException("Illegal payment status transition " + status + " -> " + next
+                    + " for transaction " + transactionId);
+        }
+        this.status = next;
+    }
+
+    public boolean isReviewFlagged() {
+        return Boolean.TRUE.equals(reviewRequired);
     }
 }

@@ -6,13 +6,10 @@ import com.bhagwat.scm.paymentService.dto.cashfree.CfCreateOrderRequest;
 import com.bhagwat.scm.paymentService.dto.cashfree.CfCreateOrderResponse;
 import com.bhagwat.scm.paymentService.dto.cashfree.CfCustomerDetails;
 import com.bhagwat.scm.paymentService.dto.cashfree.CfOrderMeta;
-import com.bhagwat.scm.paymentService.dto.cashfree.payout.CfPayoutTransferRequest;
-import com.bhagwat.scm.paymentService.dto.cashfree.payout.CfPayoutTransferResponse;
 import com.bhagwat.scm.paymentService.dto.wallet.AccountToAccountTransferRequest;
 import com.bhagwat.scm.paymentService.entity.wallet.WalletTransfer;
 import com.bhagwat.scm.paymentService.repository.WalletTransferRepository;
 import com.bhagwat.scm.paymentService.rest.CashfreeGatewayClient;
-import com.bhagwat.scm.paymentService.rest.CashfreePayoutClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -37,7 +34,7 @@ import java.time.format.DateTimeFormatter;
 public class AccountToAccountTransferService {
 
     private final CashfreeGatewayClient    gatewayClient;
-    private final CashfreePayoutClient     payoutClient;
+    private final PayoutExecutor           payoutExecutor;
     private final CashfreeProperties       cashfreeProps;
     private final WalletTransferRepository transferRepo;
     private final WalletAuditService       auditService;
@@ -86,45 +83,22 @@ public class AccountToAccountTransferService {
      * Called by WalletWebhookHandler when PG collection succeeds.
      * Triggers the payout leg to the destination account.
      */
+    /**
+     * Called by WalletWebhookHandler (inside its transaction) when PG collection succeeds.
+     * Records the collection and the payout intent (PAYOUT_PENDING) in that transaction; the Cashfree payout
+     * call is made only after it commits (PayoutExecutor), never inside it. If the call is lost or times out,
+     * PayoutReconciliationJob resolves the transfer.
+     */
     @Transactional
     public WalletTransfer onPaymentCollected(WalletTransfer transfer, String cfPaymentId) {
-        log.info("A2A collection confirmed, initiating payout: transferId={}", transfer.getTransferId());
-
+        log.info("A2A collection confirmed, queueing payout: transferId={}", transfer.getTransferId());
         transfer.setCfPaymentId(cfPaymentId);
-        transfer.setStatus(WalletTransferStatus.COLLECTING);
-        transferRepo.save(transfer);
-
-        CfPayoutTransferRequest payoutReq = CfPayoutTransferRequest.builder()
-                .transferId("PAYOUT-" + transfer.getTransferId())
-                .transferAmount(transfer.getNetAmount())
-                .transferRemarks(transfer.getDescription())
-                .beneficiary(CfPayoutTransferRequest.CfPayoutBeneficiary.builder()
-                        .beneficiaryName(transfer.getDestinationAccountName())
-                        .bankAccount(CfPayoutTransferRequest.CfPayoutBeneficiary.BankAccount.builder()
-                                .accountNumber(transfer.getDestinationAccountNumber())
-                                .accountIfsc(transfer.getDestinationIfsc())
-                                .build())
-                        .build())
-                .build();
-
-        try {
-            CfPayoutTransferResponse cfPayout = payoutClient.initiateTransfer(payoutReq);
-            transfer.setCfPayoutId(cfPayout.getCfTransferId());
-            transfer.setStatus(WalletTransferStatus.PAYOUT_INITIATED);
-            transfer = transferRepo.save(transfer);
-            auditService.recordTransferEvent(AuditEventType.TRANSFER_PAYOUT_INITIATED,
-                    transfer.getTransferId(), WalletTransferStatus.COLLECTING.name(),
-                    WalletTransferStatus.PAYOUT_INITIATED.name(),
-                    "A2A payout initiated: " + cfPayout.getCfTransferId());
-        } catch (Exception e) {
-            log.error("A2A payout initiation failed: transferId={}", transfer.getTransferId(), e);
-            transfer.setStatus(WalletTransferStatus.FAILED);
-            transfer.setFailureReason("Payout initiation failed after collection: " + e.getMessage());
-            transferRepo.save(transfer);
-            auditService.recordTransferEvent(AuditEventType.TRANSFER_FAILED,
-                    transfer.getTransferId(), WalletTransferStatus.COLLECTING.name(),
-                    WalletTransferStatus.FAILED.name(), e.getMessage());
-        }
+        transfer.setStatus(WalletTransferStatus.PAYOUT_PENDING);
+        transfer = transferRepo.save(transfer);
+        auditService.recordTransferEvent(AuditEventType.TRANSFER_COLLECTION_COMPLETED,
+                transfer.getTransferId(), WalletTransferStatus.PENDING_PAYMENT.name(),
+                WalletTransferStatus.PAYOUT_PENDING.name(), "A2A collection confirmed, payout pending");
+        payoutExecutor.dispatchAfterCommit(transfer.getTransferId());
         return transfer;
     }
 }

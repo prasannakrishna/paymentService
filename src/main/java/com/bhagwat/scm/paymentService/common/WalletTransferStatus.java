@@ -9,13 +9,14 @@ package com.bhagwat.scm.paymentService.common;
  *   INITIATED → COMPLETED | FAILED
  *
  * W2A:
- *   INITIATED → DEBITED → PAYOUT_INITIATED → COMPLETED | FAILED | REVERSED
+ *   INITIATED → PAYOUT_PENDING → PAYOUT_INITIATED → COMPLETED | FAILED | REVERSED
+ *   (PAYOUT_PENDING → REVERSED when Cashfree definitely rejects the payout)
  *
  * A2W:
  *   INITIATED → PENDING_PAYMENT → COLLECTING → COMPLETED | FAILED
  *
  * A2A:
- *   INITIATED → PENDING_PAYMENT → COLLECTING → PAYOUT_INITIATED → COMPLETED | FAILED | REVERSED
+ *   INITIATED → PENDING_PAYMENT → COLLECTING → PAYOUT_PENDING → PAYOUT_INITIATED → COMPLETED | FAILED | REVERSED
  */
 public enum WalletTransferStatus {
     /** DB record created; no action taken yet. */
@@ -26,6 +27,12 @@ public enum WalletTransferStatus {
     COLLECTING,
     /** Source wallet debited; awaiting payout dispatch (W2A, A2A). */
     DEBITED,
+    /**
+     * Wallet debited (or payment collected) and the intent committed; the Cashfree payout call has not
+     * been acknowledged yet (not sent, or outcome unknown after a timeout). Resolved by the payout dispatcher
+     * or by PayoutReconciliationJob querying Cashfree.
+     */
+    PAYOUT_PENDING,
     /** Cashfree payout initiated; awaiting bank settlement (W2A, A2A). */
     PAYOUT_INITIATED,
     /** Both legs complete — funds fully transferred. */

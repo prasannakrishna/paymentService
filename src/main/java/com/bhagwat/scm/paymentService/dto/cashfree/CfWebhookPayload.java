@@ -85,5 +85,8 @@ public class CfWebhookPayload {
 
         @JsonProperty("bank_reference")
         private String bankReference;
+        /** upi | credit_card | debit_card | netbanking | ... */
+        @JsonProperty("payment_group")
+        private String paymentGroup;
     }
 }

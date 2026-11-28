@@ -84,6 +84,13 @@ public class WalletWebhookHandler {
             return true;
         }
 
+        if (transfer.getStatus() == WalletTransferStatus.PAYOUT_PENDING
+                || transfer.getStatus() == WalletTransferStatus.PAYOUT_INITIATED) {
+            log.info("Duplicate PG webhook ignored (payout already queued): transferId={} status={}",
+                    transfer.getTransferId(), transfer.getStatus());
+            return true;
+        }
+
         auditService.recordAsync(AuditEventType.WEBHOOK_RECEIVED, transfer.getTransferId(),
                 "PG webhook: event=" + eventType + " orderId=" + orderId);
 
@@ -91,6 +98,16 @@ public class WalletWebhookHandler {
 
         switch (eventType) {
             case "PAYMENT_SUCCESS_WEBHOOK" -> {
+                if (!paidAmountMatches(transfer, payload)) {
+                    // Do not credit or pay out on an amount we did not ask for; leave the transfer for review.
+                    log.error("PAYMENT NEEDS REVIEW: wallet transfer {} amount/currency mismatch: expected {} {} got {} {}",
+                            transfer.getTransferId(), transfer.getAmount(), transfer.getCurrency(),
+                            payload.getData().getPayment().getPaymentAmount(),
+                            payload.getData().getPayment().getPaymentCurrency());
+                    auditService.recordAsync(AuditEventType.WEBHOOK_RECEIVED, transfer.getTransferId(),
+                            "PG success webhook REJECTED: amount/currency mismatch, manual review required");
+                    return true;
+                }
                 if (transfer.getTransferType() == TransferType.ACCOUNT_TO_WALLET) {
                     a2wService.onPaymentSuccess(transfer, cfPaymentId, balanceService);
                     // A2W completes here — wallet credited; publish success event
@@ -120,7 +137,7 @@ public class WalletWebhookHandler {
 
     @Transactional
     public void handlePayoutWebhook(String rawBody, String signature, String timestamp) {
-        if (!signatureVerifier.verify(timestamp, rawBody, signature)) {
+        if (!signatureVerifier.verifyPayout(timestamp, rawBody, signature)) {
             auditService.recordAsync(AuditEventType.WEBHOOK_SIGNATURE_FAILED, null,
                     "Payout webhook signature verification failed");
             throw new PaymentGatewayException("Invalid payout webhook signature", HttpStatus.UNAUTHORIZED);
@@ -212,6 +229,15 @@ public class WalletWebhookHandler {
             log.error("CRITICAL: Failed to reverse debit for transferId={}. Manual intervention required.",
                     transfer.getTransferId(), e);
         }
+    }
+
+    private boolean paidAmountMatches(WalletTransfer transfer, CfWebhookPayload payload) {
+        CfWebhookPayload.CfWebhookPayment p = payload.getData().getPayment();
+        String currency = p.getPaymentCurrency() != null ? p.getPaymentCurrency()
+                : payload.getData().getOrder().getOrderCurrency();
+        return p.getPaymentAmount() != null
+                && p.getPaymentAmount().compareTo(transfer.getAmount()) == 0
+                && currency != null && currency.equalsIgnoreCase(transfer.getCurrency());
     }
 
     private boolean isTerminal(WalletTransferStatus status) {
