@@ -108,6 +108,26 @@ public class WalletService {
 
     // ── Status management ─────────────────────────────────────────────────────
 
+    /**
+     * Payment methods of a customer: the customer's ACTIVE individual wallet, if one exists.
+     * Never throws for an unknown customer; an empty list means "no saved methods".
+     */
+    @Transactional(readOnly = true)
+    public java.util.List<com.bhagwat.scm.paymentService.dto.wallet.PaymentMethodDto> getPaymentMethods(String customerId) {
+        return individualRepo.findByCustomerId(customerId)
+                .filter(w -> w.getStatus() == WalletStatus.ACTIVE)
+                .map(w -> java.util.List.of(com.bhagwat.scm.paymentService.dto.wallet.PaymentMethodDto.builder()
+                        .methodId(w.getWalletId())
+                        .type("WALLET")
+                        .displayLabel("Commart Wallet (" + w.getCurrency() + " " + w.getBalance().toPlainString() + ")")
+                        .isDefault(true)
+                        .balance(w.getBalance())
+                        .currency(w.getCurrency())
+                        .status(w.getStatus().name())
+                        .build()))
+                .orElse(java.util.List.of());
+    }
+
     @Transactional
     public WalletResponse freezeWallet(String walletId, WalletType walletType) {
         return setStatus(walletId, walletType, WalletStatus.FROZEN, AuditEventType.WALLET_FROZEN);

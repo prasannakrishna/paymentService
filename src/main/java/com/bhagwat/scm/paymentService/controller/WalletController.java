@@ -86,6 +86,12 @@ public class WalletController {
         return ResponseEntity.ok(walletService.getIndividualWalletByCustomer(customerId));
     }
 
+    /** Saved payment methods of a customer (used by the customer app's payment page). 200 with [] when none. */
+    @GetMapping("/customer/{customerId}/methods")
+    public ResponseEntity<java.util.List<PaymentMethodDto>> getPaymentMethods(@PathVariable String customerId) {
+        return ResponseEntity.ok(walletService.getPaymentMethods(customerId));
+    }
+
     // ── Status management ─────────────────────────────────────────────────────
 
     @PatchMapping("/{walletType}/{walletId}/freeze")
