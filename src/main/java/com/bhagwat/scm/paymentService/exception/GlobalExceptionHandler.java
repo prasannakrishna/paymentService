@@ -92,6 +92,14 @@ public class GlobalExceptionHandler {
         return pd;
     }
 
+    /** Unknown routes are a client error, not a server failure. */
+    @ExceptionHandler(org.springframework.web.servlet.resource.NoResourceFoundException.class)
+    public ProblemDetail handleNoResource(org.springframework.web.servlet.resource.NoResourceFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, "No endpoint " + ex.getResourcePath());
+        pd.setTitle("Not Found");
+        return pd;
+    }
+
     @ExceptionHandler(Exception.class)
     public ProblemDetail handleGeneric(Exception ex) {
         log.error("Unexpected error", ex);
