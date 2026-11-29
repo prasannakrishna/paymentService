@@ -75,6 +75,13 @@ public class WalletController {
                 .body(walletService.createIndividualWallet(request));
     }
 
+    /** Idempotent: returns the customer's wallet, creating it if missing (backfill / admin). */
+    @PostMapping("/individual/ensure")
+    public ResponseEntity<WalletResponse> ensureIndividualWallet(@RequestBody java.util.Map<String, String> body) {
+        return ResponseEntity.ok(walletService.ensureIndividualWallet(body.get("customerId"), body.get("customerName"),
+                body.get("customerEmail"), body.get("customerPhone")));
+    }
+
     @GetMapping("/individual/{walletId}")
     public ResponseEntity<WalletResponse> getIndividualWallet(@PathVariable String walletId) {
         return ResponseEntity.ok(walletService.getIndividualWallet(walletId));

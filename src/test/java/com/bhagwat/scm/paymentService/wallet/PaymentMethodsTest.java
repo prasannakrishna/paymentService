@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class PaymentMethodsTest {
@@ -42,6 +43,26 @@ class PaymentMethodsTest {
         String json = new ObjectMapper().writeValueAsString(m.get(0));
         assertTrue(json.contains("\"isDefault\":true"), json);
         assertTrue(json.contains("\"displayLabel\":\"Commart Wallet (INR 250.00)\""), json);
+    }
+
+    @Test
+    void ensureIsIdempotent_andCleansContactDetails() throws Exception {
+        IndividualWalletRepository repo = mock(IndividualWalletRepository.class);
+        IndividualWallet existing = IndividualWallet.builder().walletId("W9").customerId("C9").customerName("X")
+                .balance(BigDecimal.ZERO).currency("INR").status(WalletStatus.ACTIVE).build();
+        when(repo.findByCustomerId("C9")).thenReturn(Optional.of(existing));
+        WalletService s = service(repo);
+        assertEquals("W9", s.ensureIndividualWallet("C9", "X", null, null).getWalletId());
+        verify(repo, never()).save(any());
+
+        when(repo.findByCustomerId("C10")).thenReturn(Optional.empty());
+        when(repo.save(any())).thenAnswer(i -> i.getArgument(0));
+        s.ensureIndividualWallet("C10", "Asha Rao", "not-an-email", "+91 98450 12345");
+        org.mockito.ArgumentCaptor<IndividualWallet> saved = org.mockito.ArgumentCaptor.forClass(IndividualWallet.class);
+        verify(repo).save(saved.capture());
+        assertNull(saved.getValue().getCustomerEmail());
+        assertEquals("9845012345", saved.getValue().getCustomerPhone());
+        assertEquals(WalletStatus.ACTIVE, saved.getValue().getStatus());
     }
 
     @Test

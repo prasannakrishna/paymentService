@@ -22,7 +22,9 @@ public class FinanceTopicsConfig {
                 "payment.collected",
                 "payment.customer.transactions",
                 "payment.org.transactions",
-                "payment.dead.letter"
+                "payment.dead.letter",
+                "customer-events",
+                "customer-events.DLT"
     };
 
     @Bean

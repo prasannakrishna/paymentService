@@ -96,6 +96,34 @@ public class WalletService {
         return toResponse(wallet);
     }
 
+    /**
+     * Idempotent wallet creation used when a customer registers (customer-events) and for backfills.
+     * Returns the existing wallet if there is one. Contact details are best effort: an email or phone that would
+     * fail the public API's validation is stored as null instead of blocking the wallet.
+     */
+    @Transactional
+    public WalletResponse ensureIndividualWallet(String customerId, String customerName, String email, String phone) {
+        if (customerId == null || customerId.isBlank()) throw new IllegalArgumentException("customerId is required");
+        java.util.Optional<IndividualWallet> existing = individualRepo.findByCustomerId(customerId);
+        if (existing.isPresent()) return toResponse(existing.get());
+        CreateIndividualWalletRequest req = new CreateIndividualWalletRequest();
+        req.setCustomerId(customerId);
+        req.setCustomerName(customerName == null || customerName.isBlank() ? customerId : customerName.trim());
+        req.setCustomerEmail(email != null && email.matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$") ? email.trim() : null);
+        req.setCustomerPhone(normalisePhone(phone));
+        // Two concurrent deliveries for one customer: the unique customerId index rejects the second insert at
+        // commit; the Kafka retry then finds the existing wallet above.
+        return createIndividualWallet(req);
+    }
+
+    /** Last 10 digits of an Indian mobile (+91 / 0 prefixes dropped), or null if it is not one. */
+    static String normalisePhone(String phone) {
+        if (phone == null) return null;
+        String d = phone.replaceAll("\\D", "");
+        if (d.length() > 10) d = d.substring(d.length() - 10);
+        return d.matches("^[6-9]\\d{9}$") ? d : null;
+    }
+
     public WalletResponse getIndividualWallet(String walletId) {
         return toResponse(individualRepo.findById(walletId)
                 .orElseThrow(() -> new WalletNotFoundException(walletId)));
